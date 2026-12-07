@@ -1136,6 +1136,14 @@ class TranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(output.endswith("Client: Delivery complete\n\n"))
         self.assertEqual(output.count("\n\n"), 1)
 
+    async def test_clipboard_shortcut_report_does_not_claim_delivery(self):
+        details = "total_ms=1106 client_paste_shortcut_sent_ms=120 paste_target_class=TelegramDesktop"
+        _, output, _ = await self.render_request(
+            device="cuda", desktop=True,
+            delivery_payload={"status": "complete", "details": details},
+        )
+        self.assertTrue(output.endswith(f"Client: Paste shortcut sent (unconfirmed): {details}\n\n"))
+
     async def test_desktop_empty_transcript_closes_without_delivery_report(self):
         for text in ("", " \t "):
             with self.subTest(text=text):

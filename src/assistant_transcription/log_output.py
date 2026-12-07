@@ -20,7 +20,7 @@ class FriendlyLogSource(logging.Filter):
         message = record.getMessage()
         if (
             record.name == "assistant.whisper"
-            and message.startswith(("Delivery ", "Recording prepared:"))
+            and message.startswith(("Delivery ", "Paste shortcut sent", "Recording prepared:"))
         ):
             record.source = "Client"
         elif record.name in {"assistant.whisper", "uvicorn", "uvicorn.access", "uvicorn.error"}:
@@ -130,7 +130,7 @@ def service_log(*args, **kwargs) -> None:
             prefix, _, timing = output.partition(" ")
             color_message = f"{ansi(prefix, ANSI_CYAN)} {colour_timing_fields(timing)}"
         elif output.startswith(
-            ("Delivery complete: ", "Delivery refused: ", "Recording prepared: ")
+            ("Delivery complete: ", "Paste shortcut sent (unconfirmed): ", "Recording prepared: ")
         ):
             label, timing = output.split(": ", 1)
             color_message = (

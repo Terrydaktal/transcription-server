@@ -924,6 +924,8 @@ async def desktop_delivery_report(request: Request):
         "refused": "Delivery refused",
         "failed": "Delivery failed",
     }.get(status, f"Delivery report received [{status}]")
+    if status == "complete" and re.search(r"\b(?:client_paste_shortcut_sent_ms|paste_shortcut)=", details):
+        label = "Paste shortcut sent (unconfirmed)"
     separator = "\n" if status in {"complete", "refused", "failed"} else ""
     if details:
         print(f"{label}: {details}{separator}")
