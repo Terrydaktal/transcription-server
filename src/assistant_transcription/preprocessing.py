@@ -22,6 +22,10 @@ LOW_FREQUENCY_MASK = (
     np.fft.rfftfreq(FRAME_SIZE, 1.0 / ANALYSIS_SAMPLE_RATE)
     < LOW_FREQUENCY_LIMIT_HZ
 )
+_SPECTRUM_WEIGHTS = np.full(FRAME_SIZE // 2 + 1, 2.0)
+_SPECTRUM_WEIGHTS[[0, -1]] = 1.0
+_LOW_POWER_WEIGHTS = _SPECTRUM_WEIGHTS[LOW_FREQUENCY_MASK] / FRAME_SIZE**2
+ANALYSIS_BATCH_FRAMES = 256
 
 
 def _dbfs(value: float) -> float:
@@ -123,19 +127,6 @@ def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
     peak = 0.0
     buffer = np.empty(0, dtype=np.float32)
 
-    def analyze_frame(frame: np.ndarray) -> None:
-        frame64 = frame.astype(np.float64, copy=False)
-        frame_rms = float(np.sqrt(np.mean(np.square(frame64)) + 1e-12))
-        frame_levels.append(_dbfs(frame_rms))
-
-        spectrum = np.fft.rfft(frame64)
-        low_spectrum = np.where(LOW_FREQUENCY_MASK, spectrum, 0.0)
-        low_signal = np.fft.irfft(low_spectrum, n=len(frame64))
-        total_power = float(np.mean(np.square(frame64))) + 1e-12
-        low_power = float(np.mean(np.square(low_signal)))
-        frame_low_ratios.append(low_power / total_power)
-        frame_low_dbfs.append(_dbfs(math.sqrt(low_power)))
-
     for samples in _resampled_frames(audio_path):
         sample_count += len(samples)
         samples64 = samples.astype(np.float64, copy=False)
@@ -143,9 +134,19 @@ def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
         if samples.size:
             peak = max(peak, float(np.max(np.abs(samples64))))
         buffer = np.concatenate((buffer, samples))
-        while len(buffer) >= FRAME_SIZE:
-            analyze_frame(buffer[:FRAME_SIZE])
-            buffer = buffer[HOP_SIZE:]
+        if len(buffer) < FRAME_SIZE:
+            continue
+        windows = np.lib.stride_tricks.sliding_window_view(buffer, FRAME_SIZE)[::HOP_SIZE]
+        for start in range(0, len(windows), ANALYSIS_BATCH_FRAMES):
+            frames = windows[start : start + ANALYSIS_BATCH_FRAMES].astype(np.float64)
+            total_power = np.mean(np.square(frames), axis=1) + 1e-12
+            spectrum = np.fft.rfft(frames)[:, LOW_FREQUENCY_MASK]
+            # Parseval's theorem gives the same band power without an inverse FFT.
+            low_power = np.sum(np.abs(spectrum)**2 * _LOW_POWER_WEIGHTS, axis=1)
+            frame_levels.extend((10.0 * np.log10(total_power)).tolist())
+            frame_low_ratios.extend((low_power / total_power).tolist())
+            frame_low_dbfs.extend((10.0 * np.log10(np.maximum(low_power, 1e-24))).tolist())
+        buffer = buffer[len(windows) * HOP_SIZE :]
 
     if not frame_levels or sample_count == 0:
         raise ValueError(f"Audio file contains no decodable samples: {audio_path}")
@@ -210,6 +211,7 @@ def prepare_audio_for_transcription(
     audio_path: str | Path,
     *,
     enabled: bool = True,
+    analyze_when_disabled: bool = False,
     cutoff_hz: float = 80.0,
     ratio_threshold: float = 0.25,
     absolute_dbfs_threshold: float = -35.0,
@@ -220,10 +222,12 @@ def prepare_audio_for_transcription(
     temporary_path: Path | None = None
 
     try:
-        result.analysis = analyze_audio(source_path)
         if not enabled:
             result.filter_reason = "disabled"
+            if analyze_when_disabled:
+                result.analysis = analyze_audio(source_path)
         else:
+            result.analysis = analyze_audio(source_path)
             should_filter, reason = result.analysis.should_filter(
                 ratio_threshold=ratio_threshold,
                 absolute_dbfs_threshold=absolute_dbfs_threshold,

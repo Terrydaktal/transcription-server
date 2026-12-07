@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -315,6 +316,34 @@ class FasterWhisperBatchingTests(unittest.TestCase):
         self.assertEqual(transcriber.transcribe_file("audio.wav"), "ordinary")
         transcriber._transcribe_batched.assert_not_called()
         transcriber._transcribe_with_model.assert_called_once_with(transcriber.model, "audio.wav")
+
+    def test_measured_duration_skips_metadata_probe(self):
+        transcriber = self.make_transcriber(duration_seconds=None)
+        transcriber._transcribe_batched = Mock(return_value="batched")
+        transcriber._transcribe_with_model = Mock(return_value="ordinary")
+
+        self.assertEqual(transcriber.transcribe_file("phone.flac", duration_seconds=61), "batched")
+        self.assertEqual(transcriber.transcribe_file("phone.flac", duration_seconds=10), "ordinary")
+        transcriber._audio_duration_seconds.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required")
+    def test_metadata_free_flac_batches_even_without_preprocessing(self):
+        transcriber = self.make_transcriber(duration_seconds=None)
+        transcriber._transcribe_batched = Mock(return_value="batched")
+        with tempfile.NamedTemporaryFile(suffix=".flac") as audio_file:
+            flac = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                "-t", "61", "-c:a", "flac", "-f", "flac", "pipe:1",
+            ])
+            audio_file.write(flac)
+            audio_file.flush()
+            self.assertIsNone(FasterWhisperTranscriber._audio_duration_seconds(
+                transcriber, audio_file.name
+            ))
+            self.assertEqual(transcriber.transcribe_file(audio_file.name), "batched")
+            transcriber._transcribe_batched.assert_called_once_with(
+                transcriber.model, audio_file.name
+            )
 
     def test_batched_failure_retries_ordinary_gpu_without_unloading_model(self):
         transcriber = self.make_transcriber()
@@ -933,6 +962,35 @@ class TimingFormatTests(unittest.TestCase):
 
 
 class TranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_raw_forwards_preprocessing_duration_and_reports_gpu_wait(self):
+        async def receive():
+            return {"type": "http.request", "body": b"audio", "more_body": False}
+
+        request = Request({"type": "http", "headers": []}, receive=receive)
+        transcriber = FasterWhisperTranscriber.__new__(FasterWhisperTranscriber)
+        transcriber.transcribe_file = Mock(return_value="Test transcript.")
+        prepared = SimpleNamespace(
+            transcription_path="fixture.audio",
+            analysis=SimpleNamespace(duration_seconds=61.0, as_dict=lambda: {}),
+            filtered_analysis=None,
+            filter_applied=False,
+            filter_reason="within-thresholds",
+            error=None,
+            as_dict=lambda: {},
+        )
+        with (
+            patch.object(app.state, "runtime_config", build_runtime_config()),
+            patch.object(app.state, "transcriber", transcriber),
+            patch.object(app.state, "variant_post_processor", None),
+            patch("whisper_service.ensure_transcriber_loaded"),
+            patch("whisper_service.write_recovery_copy"),
+            patch("whisper_service.prepare_audio_for_transcription", return_value=nullcontext(prepared)),
+        ):
+            response = await transcribe_raw(request)
+        self.assertEqual(response["text"], "Test transcript.")
+        self.assertGreaterEqual(response["timings"]["queue_wait_ms"], 0)
+        transcriber.transcribe_file.assert_called_once_with("fixture.audio", duration_seconds=61.0)
+
     async def render_request(
         self,
         *,

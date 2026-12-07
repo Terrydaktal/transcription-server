@@ -322,12 +322,13 @@ def format_timing_fields(
         "temp_file_open_ms",
         "temp_file_close_ms",
         "latest_recovery_copy_ms",
+        "audio_preprocess_ms",
+        "queue_wait_ms",
         "server_transcribe_ms",
         "postprocess_ms",
         "temp_file_cleanup_ms",
     ]
-    if "audio_preprocess_ms" in timings:
-        server_components.insert(4, "audio_preprocess_ms")
+    server_components = [key for key in server_components if key in timings]
     server_breakdown = format_timing_breakdown(
         timings,
         "server_total_ms",
@@ -423,6 +424,25 @@ def format_transcription_device(transcriber) -> str:
     return "UNKNOWN"
 
 
+async def run_file_operation(function, *args, **kwargs):
+    # Cancellation must not remove a recording (or release the GPU lock) while
+    # the worker thread is still using it.
+    operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not operation.cancelled():
+            operation.exception()
+        raise
+
+
 @app.post("/transcribe_raw")
 async def transcribe_raw(request: Request):
     request_started = time.perf_counter()
@@ -450,6 +470,7 @@ async def transcribe_raw(request: Request):
         "temp_file_close_ms": -1,
         "latest_recovery_copy_ms": -1,
         "audio_preprocess_ms": -1,
+        "queue_wait_ms": -1,
         "server_transcribe_ms": -1,
         "postprocess_ms": -1,
         "temp_file_cleanup_ms": -1,
@@ -509,14 +530,22 @@ async def transcribe_raw(request: Request):
         )
 
         preprocessing_started = time.perf_counter()
-        with prepare_audio_for_transcription(
-            tmp_path,
-            enabled=app.state.runtime_config.low_frequency_filter_enabled,
-            cutoff_hz=app.state.runtime_config.low_frequency_filter_cutoff_hz,
-            ratio_threshold=app.state.runtime_config.low_frequency_filter_ratio_threshold,
-            absolute_dbfs_threshold=app.state.runtime_config.low_frequency_filter_absolute_dbfs,
-            dc_offset_threshold=app.state.runtime_config.low_frequency_filter_dc_offset_threshold,
-        ) as preprocessing_result:
+        config = app.state.runtime_config
+        with ExitStack() as preprocessing_stack:
+            preparation = prepare_audio_for_transcription(
+                tmp_path,
+                enabled=config.low_frequency_filter_enabled,
+                cutoff_hz=config.low_frequency_filter_cutoff_hz,
+                ratio_threshold=config.low_frequency_filter_ratio_threshold,
+                absolute_dbfs_threshold=config.low_frequency_filter_absolute_dbfs,
+                dc_offset_threshold=config.low_frequency_filter_dc_offset_threshold,
+            )
+            if config.low_frequency_filter_enabled:
+                preprocessing_result = await run_file_operation(
+                    preprocessing_stack.enter_context, preparation
+                )
+            else:
+                preprocessing_result = preprocessing_stack.enter_context(preparation)
             timings["audio_preprocess_ms"] = round(
                 (time.perf_counter() - preprocessing_started) * 1000
             )
@@ -543,16 +572,23 @@ async def transcribe_raw(request: Request):
                 f"audio_preprocess_ms={timings['audio_preprocess_ms']}"
             )
 
-            transcribe_started = time.perf_counter()
+            queue_started = time.perf_counter()
             async with get_gpu_lock().hold(priority=PRIORITY_LIVE_DICTATION):
+                timings["queue_wait_ms"] = round((time.perf_counter() - queue_started) * 1000)
+                transcribe_started = time.perf_counter()
                 inference_attempted = True
-                original_text = await asyncio.to_thread(
-                    app.state.transcriber.transcribe_file,
+                transcriber = app.state.transcriber
+                options = {}
+                if isinstance(transcriber, FasterWhisperTranscriber) and preprocessing_result.analysis:
+                    options["duration_seconds"] = preprocessing_result.analysis.duration_seconds
+                original_text = await run_file_operation(
+                    transcriber.transcribe_file,
                     preprocessing_result.transcription_path,
+                    **options,
                 )
-            timings["server_transcribe_ms"] = round(
-                (time.perf_counter() - transcribe_started) * 1000
-            )
+                timings["server_transcribe_ms"] = round(
+                    (time.perf_counter() - transcribe_started) * 1000
+                )
 
         postprocess_started = time.perf_counter()
         canonicalized_text = canonicalize_technical_text(original_text)

@@ -20,6 +20,20 @@ def write_wav(path: Path, samples: np.ndarray) -> None:
 
 
 class AudioPreprocessingTests(unittest.TestCase):
+    @patch("assistant_transcription.preprocessing.analyze_audio")
+    def test_disabled_filter_skips_analysis_unless_requested(self, analyze):
+        with prepare_audio_for_transcription("fixture.wav", enabled=False) as result:
+            self.assertEqual(result.transcription_path, "fixture.wav")
+            self.assertEqual(result.filter_reason, "disabled")
+            self.assertIsNone(result.analysis)
+        analyze.assert_not_called()
+        with prepare_audio_for_transcription(
+            "fixture.wav", enabled=False, analyze_when_disabled=True
+        ) as result:
+            self.assertIs(result.analysis, analyze.return_value)
+            self.assertFalse(result.filter_applied)
+        analyze.assert_called_once()
+
     def make_recordings(self, directory: str) -> tuple[Path, Path]:
         sample_count = 16_000 * 2
         time_axis = np.arange(sample_count, dtype=np.float64) / 16_000

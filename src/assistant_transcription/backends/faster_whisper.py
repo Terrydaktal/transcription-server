@@ -3,6 +3,7 @@ from typing import Any
 
 from ..config import RuntimeConfig
 from ..log_output import service_log as print
+from ..preprocessing import ANALYSIS_SAMPLE_RATE, _resampled_frames
 from ..segments import SegmentTranscriptionResult
 
 
@@ -43,8 +44,12 @@ class FasterWhisperTranscriber:
         self.last_language_probability: float | None = None
         self._load_primary_model()
 
-    def transcribe_file(self, audio_path: str) -> str:
-        return self._run_transcription(audio_path, options=None)
+    def transcribe_file(
+        self, audio_path: str, *, duration_seconds: float | None = None
+    ) -> str:
+        return self._run_transcription(
+            audio_path, options=None, duration_seconds=duration_seconds
+        )
 
     def transcribe_segments(
         self,
@@ -66,6 +71,8 @@ class FasterWhisperTranscriber:
         self,
         audio_path: str,
         options: dict[str, Any] | None,
+        *,
+        duration_seconds: float | None = None,
     ) -> str:
         self.last_segment_metadata = []
         self.last_language = None
@@ -76,17 +83,19 @@ class FasterWhisperTranscriber:
         self._active_options = opts
         try:
             primary_model = self._get_primary_model()
-            duration_seconds = self._audio_duration_seconds(audio_path)
-
             batched_override = opts.get("batched")
             batch_size = int(opts.get("batch_size") or self.config.long_audio_batch_size)
             if batched_override is not None:
                 use_batched = bool(batched_override) and batch_size > 0
+            elif not self.config.device.startswith("cuda") or batch_size <= 1:
+                use_batched = False
             else:
+                if duration_seconds is None:
+                    duration_seconds = self._audio_duration_seconds(audio_path)
+                if duration_seconds is None:
+                    duration_seconds = self._decoded_duration_seconds(audio_path)
                 use_batched = (
-                    self.config.device.startswith("cuda")
-                    and batch_size > 1
-                    and duration_seconds is not None
+                    duration_seconds is not None
                     and duration_seconds >= self.config.batch_threshold_seconds
                 )
 
@@ -330,17 +339,25 @@ class FasterWhisperTranscriber:
             import av
 
             with av.open(audio_path) as container:
-                if container.duration is not None:
+                if container.duration is not None and container.duration > 0:
                     return float(container.duration / av.time_base)
                 for stream in container.streams.audio:
-                    if stream.duration is not None and stream.time_base is not None:
+                    if stream.duration and stream.duration > 0 and stream.time_base is not None:
                         return float(stream.duration * stream.time_base)
         except Exception as exc:
             print(
-                "WARNING: Could not inspect audio duration; using ordinary transcription: "
+                "WARNING: Could not read audio duration from the container: "
                 f"{exc}"
             )
         return None
+
+    @staticmethod
+    def _decoded_duration_seconds(audio_path: str) -> float | None:
+        try:
+            return sum(len(frame) for frame in _resampled_frames(audio_path)) / ANALYSIS_SAMPLE_RATE
+        except Exception as exc:
+            print(f"WARNING: Could not measure audio duration: {exc}")
+            return None
 
     def _release_cuda_cache(self) -> None:
         gc.collect()
