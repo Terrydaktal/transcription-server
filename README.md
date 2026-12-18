@@ -12,7 +12,7 @@ The [transcription experiment catalogue](docs/asr-experiments.md) records the mo
 transcription-server/
 ├── pyproject.toml, uv.lock              # uv environment and CUDA/ASR extras
 ├── whisper_service.py                   # Compatibility launcher (delegates to assistant_transcription.server)
-├── deploy-ai                            # Publish committed main revisions to the ai ROCm systemd service
+├── deploy-ai                            # Deploy the desktop source to the aimgr Whisper worker on ai
 ├── transcription_consensus.py           # Symlink to src/assistant_transcription/consensus/merge.py for benchmarks
 ├── src/assistant_transcription/
 │   ├── batch_api.py                     # Validate bounded audio groups and lock the shared GPU worker
@@ -112,25 +112,50 @@ PYTHONPATH="$PWD/src" "$rocm_env/bin/python" whisper_service.py \
 
 #### Deploy to `ai`
 
-After pushing the server changes to `origin/main`, run:
+On `ai`, the service lives in `/mnt/ai-nvme/transcription/services/transcription-server-rocm`.
+It uses the libraries and model cache in `/mnt/ai-nvme/transcription/runtime/whisper-20261109`.
+When rebuilding the ROCm environment there, set `UV_CACHE_DIR=/mnt/ai-nvme/.cache/uv`
+and `UV_PYTHON_INSTALL_DIR=/mnt/ai-nvme/transcription/runtime/whisper-20261109/cache/uv-python`.
+
+The desktop runs this checkout with CUDA. The AI host runs a snapshot of the
+same source with its own ROCm environment. After changing the server, restart
+the desktop instance when idle and run the following from the checkout.
 
 ```bash
-./deploy-ai --check    # Check the published source and installed ROCm profile.
-./deploy-ai            # Deploy and restart the managed service if it is running.
-./deploy-ai --start    # Deploy and start a stopped service when the GPU is available.
+./deploy-ai --check
+./deploy-ai
 ```
 
-`deploy-ai` transfers the exact published commit over SSH and uses the existing
-ROCm environment on `ai`. It stages releases by SHA, waits for the running server
-to become idle, and checks the new SHA in `/health` after restarting. Failed starts
-or health checks restore the previous release. A changed dependency lock requires
-refreshing the separate ROCm environment and its exported `requirements.txt`
-before rolling out. Normal deploys stage stopped services for their next start.
+The default snapshot includes uncommitted changes to the launcher, deployer,
+project metadata, lockfile and Python and text files under
+`src/assistant_transcription/`. It excludes recordings, caches, tests and
+virtual environments. Use `--from-main` only to deploy a published version
+that already supports source fingerprints and the batch API.
 
-The command creates the user unit `transcription-server-rocm.service`, listening
-on `127.0.0.1:5001`. Stop any manual server on that port before using the managed
-service. Check it with `ssh ai 'systemctl --user status transcription-server-rocm.service'`
-or verify the revision with `ssh ai 'curl -fsS http://127.0.0.1:5001/health'`.
+The check verifies the ROCm dependency export, package imports, health
+metadata and transcription endpoints. A changed dependency lock may require
+rebuilding the ROCm environment and its exported `requirements.txt`.
+
+On the AI host, aimgr owns the systemd unit, GPU admission and idle shutdown.
+Deploy while the Whisper worker is stopped. If it is busy, let aimgr unload
+it and retry. Deployment selects `current` under the service directory without
+loading the model. The next transcription starts the selected release on
+`127.0.0.1:5001`. Use `./deploy-ai --start` to explicitly request startup
+through aimgr when the GPU is available. Earlier releases remain under
+`releases/`. The first migration preserves the previous launcher as
+`run.before-aimgr-releases` and keeps the previous `source/` tree.
+
+Compare the desktop startup fingerprint and the release selected on AI with
+
+```bash
+curl -fsS http://127.0.0.1:5001/health | jq -r .revision
+ssh ai 'readlink /mnt/ai-nvme/transcription/services/transcription-server-rocm/current'
+```
+
+The final directory name should equal the desktop SHA-256. When the AI worker
+is running, `ssh ai 'curl -fsS http://127.0.0.1:5001/health'` also reports its
+startup revision. Editing files on disk does not change a running process's
+reported revision.
 
 ### 2. Parakeet TDT 0.6B v2
 ```sh

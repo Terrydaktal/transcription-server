@@ -10,6 +10,35 @@ command = runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy-ai"))
 activate = command["activate"]
 
 
+class RuntimePathsTests(unittest.TestCase):
+    def test_preflight_checks_published_launcher_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            python = root / "env/.venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            source = root / "source"
+            source.mkdir()
+            (source / "deploy-ai").write_text(
+                "def runtime_environment(root, source):\n"
+                "    raise RuntimeError('published launcher needs obsolete paths')\n"
+            )
+            with self.assertRaisesRegex(RuntimeError, "published launcher needs obsolete paths"):
+                command["verify_release"](root, source)
+
+    def test_ai_uses_transcription_runtime(self):
+        root = Path(command["ROOT"])
+        self.assertEqual(root, Path("/mnt/ai-nvme/transcription/services/transcription-server-rocm"))
+        runtime = Path("/mnt/ai-nvme/transcription/runtime/whisper-20261109")
+        with patch.object(Path, "is_dir", return_value=True):
+            env = command["runtime_environment"](root, root / "source")
+        self.assertEqual(env["HF_HOME"], str(runtime / "cache/huggingface"))
+        self.assertEqual(env["LD_LIBRARY_PATH"].split(":")[:2], [
+            str(runtime / "production-whisper-runtime/lib"),
+            str(runtime / "runtime/.venv/lib/python3.14/site-packages/torch/lib"),
+        ])
+
+
 class DeployActivationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -31,6 +60,7 @@ class DeployActivationTests(unittest.TestCase):
             "wait_ready": self.ready,
             "systemctl": self.systemctl,
             "install_unit": self.install_unit,
+            "manager_unit": Mock(return_value=False),
             "port_in_use": Mock(return_value=False),
         }))
         self.enterContext(contextlib.redirect_stdout(None))

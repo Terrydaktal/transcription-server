@@ -66,6 +66,7 @@ from .postprocessing import (
     restore_technical_terms as restore_technical_terms,
 )
 from .preprocessing import decode_whisper, prepare_audio_for_transcription
+from .revision import source_revision
 from .terminal_title import set_terminal_title
 
 
@@ -177,6 +178,8 @@ app.state.runtime_config = None
 app.state.transcriber = None
 app.state.variant_post_processor = None
 app.state.active_transcriptions = 0
+# A running process must keep its startup identity if the checkout changes.
+app.state.revision = source_revision(REPO_ROOT)
 
 
 @app.middleware("http")
@@ -722,7 +725,7 @@ async def health():
         "model": getattr(config, "model_name", None),
         "device": format_transcription_device(transcriber) if transcriber else None,
         "loaded": transcriber is not None,
-        "revision": os.environ.get("TRANSCRIPTION_SERVER_REVISION"),
+        "revision": app.state.revision,
         "active_transcriptions": app.state.active_transcriptions,
         "gpu_busy": lock.locked,
         "gpu_waiters": lock.pending_count,

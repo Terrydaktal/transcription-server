@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a committed transcription server release to the existing ai ROCm runtime."""
+"""Publish the desktop transcription server source to the existing ai ROCm runtime."""
 
 import argparse
 import fcntl
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import socket
 import subprocess
@@ -20,7 +21,7 @@ import urllib.error
 import urllib.request
 
 
-ROOT = "/mnt/ai-nvme/qwen-radiance-public-clean-snapshot-v1/transcription-server-rocm"
+ROOT = "/mnt/ai-nvme/transcription/services/transcription-server-rocm"
 UNIT = "transcription-server-rocm.service"
 PORT = 5001
 HEALTH = f"http://127.0.0.1:{PORT}/health"
@@ -50,18 +51,41 @@ def remote_main(repo):
     return revision
 
 
+def source_archive(repo):
+    module = runpy.run_path(str(repo / "src/assistant_transcription/revision.py"))
+    files = list(module["source_files"](repo))
+    revision = module["fingerprint"](files)
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w", pax_headers={"comment": revision}) as tar:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.mode = 0o755 if name == "deploy-ai" else 0o644
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return revision, output.getvalue()
+
+
+def published_archive(repo):
+    revision = remote_main(repo)
+    archive = git(repo, "archive", "--format=tar", revision, *ARCHIVE_PATHS)
+    with tempfile.TemporaryDirectory() as tmp:
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(tmp, filter="data")
+        return source_archive(Path(tmp))
+
+
 def runtime_environment(root, source):
-    benchmark = root.parent / "asr-benchmark-20261109"
+    runtime = root.parent.parent / "runtime/whisper-20261109"
     libraries = [
-        benchmark / "production-whisper-runtime/lib",
-        benchmark / "runtime/.venv/lib/python3.14/site-packages/torch/lib",
+        runtime / "production-whisper-runtime/lib",
+        runtime / "runtime/.venv/lib/python3.14/site-packages/torch/lib",
         Path("/opt/rocm/lib"),
     ]
     env = os.environ.copy()
     for path in libraries:
         if not path.is_dir():
             raise RuntimeError(f"ROCm runtime library directory is missing: {path}")
-    cache = benchmark / "cache/huggingface"
+    cache = runtime / "cache/huggingface"
     if not cache.is_dir():
         raise RuntimeError(f"ROCm model cache is missing: {cache}")
     env.update(
@@ -83,8 +107,10 @@ def verify_release(root, source):
     python = root / "env/.venv/bin/python"
     if not python.is_file():
         raise RuntimeError(f"Install the validated ROCm environment first: {python}")
-    env = runtime_environment(root, source)
-    env["UV_CACHE_DIR"] = "/data/.cache/uv"
+    # The unit runs the published launcher, which can differ from the local deploy command.
+    launcher = runpy.run_path(str(source / "deploy-ai"))
+    env = launcher["runtime_environment"](root, source)
+    env["UV_CACHE_DIR"] = "/mnt/ai-nvme/.cache/uv"
     requirements = run(*UV_EXPORT, cwd=source, env=env, stdout=subprocess.PIPE).stdout
     if requirements.splitlines() != (root / "requirements.txt").read_bytes().splitlines():
         raise RuntimeError(
@@ -92,19 +118,26 @@ def verify_release(root, source):
             "Refresh that profile using the AMD ROCm steps in README.md before deploying this revision."
         )
     run("uv", "pip", "check", "--python", str(python), env=env)
-    env["TRANSCRIPTION_SERVER_REVISION"] = "preflight"
+    env["EXPECTED_SOURCE"] = str(source)
     run(str(python), "-c", """
 import asyncio
+import os
+from pathlib import Path
+import assistant_transcription
 import ctranslate2
 import uvicorn
 from assistant_transcription.server import app, health
+from assistant_transcription.revision import source_revision
+expected_source = Path(os.environ['EXPECTED_SOURCE'])
+if Path(assistant_transcription.__file__).resolve().parents[2] != expected_source:
+    raise SystemExit('Preflight imported the wrong server package')
 if ctranslate2.__version__ != '4.8.5':
     raise SystemExit('Expected the validated CTranslate2 4.8.5 ROCm wheel')
-expected = {'/health', '/transcribe_raw', '/transcribe_segments'}
+expected = {'/health', '/transcribe_raw', '/transcribe_segments', '/transcribe_batch'}
 if not expected.issubset(app.openapi()['paths']):
     raise SystemExit('Revision lacks the deployment-aware transcription API')
 status = asyncio.run(health())
-if status.get('revision') != 'preflight' or status.get('active_transcriptions') != 0:
+if status.get('revision') != source_revision(expected_source) or status.get('active_transcriptions') != 0:
     raise SystemExit('Revision lacks deployment health metadata')
 """, env=env)
 
@@ -193,6 +226,60 @@ def point_current(root, release):
         pending.unlink(missing_ok=True)
 
 
+# The aimgr unit already owns startup, memory limits and GPU admission. Only
+# switch the code its ExecStart runs. Keep the original launcher for rollback.
+MANAGED_RUN = b"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+launcher = (root / "current/deploy-ai").resolve(strict=True)
+os.execv(sys.executable, [sys.executable, str(launcher), "--serve", str(root)])
+"""
+LEGACY_RUN_SHA256 = "a5fd29b6e22cc961fdca4f429c2851e5b6bb7480da8a5c7d9174809879170f2f"
+
+
+def manager_unit(root):
+    unit = run("systemctl", "--user", "show", UNIT, "-p", "ExecStart", "-p", "ExecStartPre",
+               stdout=subprocess.PIPE, text=True).stdout
+    if "lifecycle.py guard whisper" in unit and f"path={root}/run ;" in unit:
+        return True
+    if root == Path(ROOT):
+        raise RuntimeError("Expected aimgr's guarded Whisper unit. Check the aimgr deployment.")
+    return False
+
+
+def prepare_managed(root, release, start, seconds):
+    launcher = root / "run"
+    previous = root / "run.before-aimgr-releases"
+    if launcher.is_symlink():
+        raise RuntimeError("Refusing to replace a custom Whisper launcher symlink")
+    original = launcher.read_bytes()
+    if original != MANAGED_RUN:
+        if hashlib.sha256(original).hexdigest() != LEGACY_RUN_SHA256:
+            raise RuntimeError("Unrecognised Whisper launcher. Original left intact.")
+        if not previous.exists():
+            os.link(launcher, previous)
+        elif previous.read_bytes() != original:
+            raise RuntimeError("Existing backup differs from Whisper launcher")
+    if is_active() or port_in_use():
+        raise RuntimeError("Whisper is running. Wait for aimgr to unload it before deploying.")
+    if original != MANAGED_RUN:
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            candidate = Path(folder) / "run"
+            candidate.write_bytes(MANAGED_RUN)
+            candidate.chmod(0o700)
+            point_current(root, release)
+            candidate.replace(launcher)
+    else:
+        point_current(root, release)
+    print(f"Selected {release.name} for aimgr's next Whisper start.", flush=True)
+    if start:
+        run(str(Path.home() / ".local/bin/aimgr"), "start", "whisper")
+        wait_ready(release.name, seconds)
+
+
 def activate(root, release, start, seconds):
     current = root / "current"
     if current.exists() and not current.is_symlink():
@@ -200,6 +287,8 @@ def activate(root, release, start, seconds):
     previous = current.resolve(strict=True) if current.is_symlink() else None
     if previous is not None and previous.parent != root / "releases":
         raise RuntimeError(f"Current release is outside the managed releases directory: {previous}")
+    if manager_unit(root):
+        return prepare_managed(root, release, start, seconds)
     active = is_active()
     if active and previous is None:
         raise RuntimeError("The service is active without a managed current release")
@@ -238,8 +327,8 @@ def activate(root, release, start, seconds):
 
 
 def publish(root, revision, archive, check, start, seconds):
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
-        raise RuntimeError("Expected an exact Git commit SHA")
+    if not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise RuntimeError("Expected an exact source SHA-256")
     os.umask(0o077)
     root = root.resolve(strict=True)
     with (root / "deploy.lock").open("a") as lock:
@@ -249,16 +338,21 @@ def publish(root, revision, archive, check, start, seconds):
             source.mkdir()
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
                 if tar.pax_headers.get("comment") != revision:
-                    raise RuntimeError("Git archive does not match the requested revision")
+                    raise RuntimeError("Source archive does not match the requested revision")
                 tar.extractall(source, filter="data")
+            if source_archive(source)[0] != revision:
+                raise RuntimeError("Source fingerprint mismatch")
             verify_release(root, source)
             if check:
-                print(f"Checked {revision}; ready for deployment.", flush=True)
+                manager_unit(root)
+                print(f"Checked {revision}.", flush=True)
                 return
             release = root / "releases" / revision
             release.parent.mkdir(exist_ok=True)
             digest = hashlib.sha256(archive).hexdigest()
             if release.exists():
+                if release.is_symlink() or source_archive(release)[0] != revision:
+                    raise RuntimeError("Existing release has been modified")
                 if (release / ".archive-sha256").read_text().strip() != digest:
                     raise RuntimeError(f"Existing release differs from the published archive: {release}")
             else:
@@ -268,10 +362,11 @@ def publish(root, revision, archive, check, start, seconds):
 
 
 def serve(root):
-    source = (root / "current").resolve(strict=True)
+    source = Path(__file__).resolve().parent
+    if source.parent != root / "releases" or source_archive(source)[0] != source.name:
+        raise RuntimeError("Unexpected or modified transcription server release")
     python = str(root / "env/.venv/bin/python")
     env = runtime_environment(root, source)
-    env["TRANSCRIPTION_SERVER_REVISION"] = source.name
     os.execve(python, [
         python, str(source / "whisper_service.py"), "--host", "127.0.0.1", "--port", str(PORT),
         "--backend", "faster-whisper", "--model", "large-v3", "--device", "cuda",
@@ -291,6 +386,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="ai", help="SSH host or alias (default: ai)")
     parser.add_argument("--root", default=ROOT, help="existing ROCm runtime directory on the SSH host")
+    parser.add_argument("--from-main", action="store_true", help="use origin/main instead of the desktop source tree")
     parser.add_argument("--check", action="store_true", help="verify the release without switching the running code")
     parser.add_argument("--start", action="store_true", help="start the managed server if it is stopped")
     parser.add_argument("--wait-seconds", type=int, default=120, help="seconds to wait for idle and healthy status")
@@ -302,16 +398,12 @@ def main():
 
     script = Path(__file__).resolve()
     repo = script.parent
-    revision = remote_main(repo)
-    try:
-        archive = git(repo, "archive", "--format=tar", revision, *ARCHIVE_PATHS)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"origin/main ({revision}) does not contain the deployable server yet") from exc
+    revision, archive = published_archive(repo) if args.from_main else source_archive(repo)
     remote = shlex.join([
         "python3", "-c", script.read_text(), "--publish", args.root, revision,
         str(int(args.check)), str(int(args.start)), str(args.wait_seconds),
     ])
-    print(f"Using origin/main at {revision} on {args.host}", flush=True)
+    print(f"Using source {revision} on {args.host}", flush=True)
     try:
         run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", args.host, remote, input=archive)
     except subprocess.CalledProcessError as exc:
