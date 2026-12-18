@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 import os
 import tempfile
 from typing import Any
+
+import numpy as np
 import wave
 
 
@@ -173,7 +175,7 @@ def _transcribe_via_vad_chunks(
 
 def transcribe_with_segments(
     transcriber: Any,
-    audio_path: str,
+    audio_path: str | np.ndarray,
     options: dict[str, Any] | None = None,
 ) -> SegmentTranscriptionResult:
     """Transcribe an audio file and return timestamped segments for any backend."""

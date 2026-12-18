@@ -23,6 +23,7 @@ from .priority_lock import (
     PRIORITY_BATCH_SEGMENTS,
     PRIORITY_LIVE_DICTATION,
     AsyncPriorityLock,
+    run_blocking,
 )
 from .segments import SegmentTranscriptionResult, transcribe_with_segments
 # Explicit re-exports support existing imports through the root whisper_service module.
@@ -63,7 +64,7 @@ from .postprocessing import (
     protect_technical_terms as protect_technical_terms,
     restore_technical_terms as restore_technical_terms,
 )
-from .preprocessing import prepare_audio_for_transcription
+from .preprocessing import decode_whisper, prepare_audio_for_transcription
 from .terminal_title import set_terminal_title
 
 
@@ -425,25 +426,6 @@ def format_transcription_device(transcriber) -> str:
     return "UNKNOWN"
 
 
-async def run_file_operation(function, *args, **kwargs):
-    # Cancellation must not remove a recording (or release the GPU lock) while
-    # the worker thread is still using it.
-    operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        while not operation.done():
-            try:
-                await asyncio.shield(operation)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not operation.cancelled():
-            operation.exception()
-        raise
-
-
 @app.post("/transcribe_raw")
 async def transcribe_raw(request: Request):
     request_started = time.perf_counter()
@@ -545,7 +527,7 @@ async def transcribe_raw(request: Request):
                 dc_offset_threshold=config.low_frequency_filter_dc_offset_threshold,
             )
             if whisper or config.low_frequency_filter_enabled:
-                preprocessing_result = await run_file_operation(
+                preprocessing_result = await run_blocking(
                     preprocessing_stack.enter_context, preparation
                 )
             else:
@@ -586,7 +568,7 @@ async def transcribe_raw(request: Request):
                 if isinstance(transcriber, FasterWhisperTranscriber) and preprocessing_result.analysis:
                     options["duration_seconds"] = preprocessing_result.analysis.duration_seconds
                 samples = getattr(preprocessing_result, "samples", None)
-                original_text = await run_file_operation(
+                original_text = await run_blocking(
                     transcriber.transcribe_file,
                     samples if samples is not None else preprocessing_result.transcription_path,
                     **options,
@@ -747,6 +729,10 @@ async def health():
     }
 
 
+
+segment_slots = asyncio.Semaphore(2)
+
+
 @app.post("/transcribe_segments")
 async def transcribe_segments(request: Request):
     """Low-priority timestamped segment transcription for batch clients (e.g. diarise).
@@ -850,19 +836,25 @@ async def transcribe_segments(request: Request):
                 content={"error": "Empty request body.", "timings": timings},
             )
 
-        queue_started = time.perf_counter()
-        async with get_gpu_lock().hold(priority=PRIORITY_BATCH_SEGMENTS):
-            timings["queue_wait_ms"] = round((time.perf_counter() - queue_started) * 1000)
-            transcribe_started = time.perf_counter()
-            result: SegmentTranscriptionResult = await asyncio.to_thread(
-                transcribe_with_segments,
-                app.state.transcriber,
-                tmp_path,
-                options,
-            )
-            timings["server_transcribe_ms"] = round(
-                (time.perf_counter() - transcribe_started) * 1000
-            )
+        # Bound decoded audio awaiting the GPU, even when many uploads arrive.
+        transcriber = app.state.transcriber
+        async with segment_slots:
+            audio = tmp_path
+            if isinstance(transcriber, FasterWhisperTranscriber):
+                started = time.perf_counter()
+                audio, _ = await run_blocking(decode_whisper, tmp_path)
+                timings["audio_preprocess_ms"] = round((time.perf_counter() - started) * 1000)
+            queue_started = time.perf_counter()
+            async with get_gpu_lock().hold(priority=PRIORITY_BATCH_SEGMENTS):
+                timings["queue_wait_ms"] = round((time.perf_counter() - queue_started) * 1000)
+                transcribe_started = time.perf_counter()
+                result: SegmentTranscriptionResult = await run_blocking(
+                    transcribe_with_segments, transcriber, audio, options
+                )
+                device = format_transcription_device(transcriber)
+                timings["server_transcribe_ms"] = round(
+                    (time.perf_counter() - transcribe_started) * 1000
+                )
 
         segments_out = result.segments
         text_out = result.text
@@ -877,7 +869,6 @@ async def transcribe_segments(request: Request):
             text_out = _pp(text_out)
 
         timings["server_total_ms"] = round((time.perf_counter() - request_started) * 1000)
-        device = format_transcription_device(app.state.transcriber)
         print(
             f"Transcribed Segments ({app.state.runtime_config.backend}, "
             f"segments={len(segments_out)}, source={result.timestamp_source}, device={device}) | "

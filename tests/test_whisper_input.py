@@ -1,17 +1,22 @@
 """Synthetic audio equivalence and scheduling checks. No model or GPU is needed."""
 
+import asyncio
 import io
 import subprocess
 import tempfile
+import threading
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from faster_whisper.audio import decode_audio
+from starlette.requests import Request
 
+from assistant_transcription import server
 from assistant_transcription.preprocessing import analyze_audio, decode_whisper, prepare_audio_for_transcription
+from assistant_transcription.priority_lock import AsyncPriorityLock
 
 
 def pcm(rate=16_000, seconds=2, *, offset=0):
@@ -71,3 +76,41 @@ class AudioTests(unittest.TestCase):
             with prepare_audio_for_transcription(self.path, whisper=True) as result:
                 self.assertFalse(result.filter_applied)
                 np.testing.assert_array_equal(result.samples, decode_audio(str(self.path)))
+
+
+class SchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_segment_retains_lock_and_file_until_worker_stops(self):
+        lock = AsyncPriorityLock()
+        started = asyncio.Event()
+        finish = threading.Event()
+        loop = asyncio.get_running_loop()
+        paths = []
+
+        def inference(engine, path, options):
+            paths.append(Path(path))
+            loop.call_soon_threadsafe(started.set)
+            finish.wait(5)
+
+        async def receive():
+            return {"type": "http.request", "body": pcm(), "more_body": False}
+
+        request = Request({"type": "http", "headers": [], "query_string": b""}, receive=receive)
+        with (
+            patch.object(server.app.state, "transcriber", Mock()),
+            patch.object(server, "get_gpu_lock", return_value=lock),
+            patch.object(server, "transcribe_with_segments", side_effect=inference),
+        ):
+            task = asyncio.create_task(server.transcribe_segments(request))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertTrue(lock.locked)
+                    self.assertTrue(paths[0].exists())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(lock.locked)
+            self.assertFalse(paths[0].exists())
