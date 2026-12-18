@@ -1059,6 +1059,9 @@ def main() -> int:
             )
             server.run(sockets=[server_socket])
             return 0 if server.started else 1
+    except KeyboardInterrupt:
+        # Uvicorn re-raises SIGINT after its graceful shutdown.
+        return 130
     except ServiceStartupError as exc:
         print(f"WARNING: {exc}")
         return 1

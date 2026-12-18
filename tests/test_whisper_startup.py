@@ -1,5 +1,6 @@
 import os
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -112,6 +113,11 @@ class ServiceStartupTests(unittest.TestCase):
                     self.fail("Duplicate IPv6 endpoint was accepted")
 
     def test_real_http_server_survives_duplicate_and_releases_endpoint_on_shutdown(self):
+        for stop_signal in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(stop_signal=stop_signal):
+                self.assert_real_http_server_releases_endpoint(stop_signal)
+
+    def assert_real_http_server_releases_endpoint(self, stop_signal):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -158,7 +164,7 @@ raise SystemExit(service.main())
                 with urllib.request.urlopen(url, timeout=1) as response:
                     self.assertEqual(response.status, 200)
             finally:
-                child.terminate()
+                child.send_signal(stop_signal)
                 try:
                     output, errors = child.communicate(timeout=10)
                 except subprocess.TimeoutExpired:
@@ -167,6 +173,9 @@ raise SystemExit(service.main())
                     raise
         self.assertIn("TEST_MODEL_LOADED", output)
         self.assertIn("Application shutdown complete", errors)
+        self.assertNotIn("Traceback", errors)
+        if stop_signal == signal.SIGINT:
+            self.assertEqual(child.returncode, 130)
         with reserve_service_endpoint("127.0.0.1", port):
             pass
 
