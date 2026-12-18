@@ -441,12 +441,12 @@ def build_runtime_config(args: argparse.Namespace | None = None) -> RuntimeConfi
     recovery_request_limit_value = (
         args.recovery_request_limit
         if args is not None and args.recovery_request_limit is not None
-        else os.environ.get("WHISPER_RECOVERY_REQUEST_LIMIT", "20")
+        else os.environ.get("WHISPER_RECOVERY_REQUEST_LIMIT", "0")
     )
     failed_recovery_limit_value = (
         args.failed_recovery_limit
         if args is not None and args.failed_recovery_limit is not None
-        else os.environ.get("WHISPER_FAILED_RECOVERY_LIMIT", "20")
+        else os.environ.get("WHISPER_FAILED_RECOVERY_LIMIT", "0")
     )
     variant_conversion_enabled = (
         (args.variant_conversion if args else None)
@@ -809,13 +809,13 @@ def parse_args() -> argparse.Namespace:
         "--recovery-request-limit",
         type=int,
         default=None,
-        help="Number of recent request recordings to retain. Defaults to 20; 0 disables it.",
+        help="Number of recent request recordings to retain for diagnostics (default: 0, disabled).",
     )
     parser.add_argument(
         "--failed-recovery-limit",
         type=int,
         default=None,
-        help="Number of failed request recordings to retain. Defaults to 20; 0 disables it.",
+        help="Number of failed request recordings to retain for diagnostics (default: 0, disabled).",
     )
     parser.add_argument(
         "--variant-conversion",

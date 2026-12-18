@@ -979,15 +979,18 @@ class TranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
             as_dict=lambda: {},
         )
         with (
+            patch.dict(os.environ, {"WHISPER_RECOVERY_REQUEST_LIMIT": "0"}),
             patch.object(app.state, "runtime_config", build_runtime_config()),
             patch.object(app.state, "transcriber", transcriber),
             patch.object(app.state, "variant_post_processor", None),
             patch("whisper_service.ensure_transcriber_loaded"),
-            patch("whisper_service.write_recovery_copy"),
+            patch("whisper_service.write_recovery_copy") as recovery_copy,
             patch("whisper_service.prepare_audio_for_transcription", return_value=nullcontext(prepared)),
         ):
             response = await transcribe_raw(request)
         self.assertEqual(response["text"], "Test transcript.")
+        self.assertEqual(response["timings"]["latest_recovery_copy_ms"], -1)
+        recovery_copy.assert_not_called()
         self.assertGreaterEqual(response["timings"]["queue_wait_ms"], 0)
         transcriber.transcribe_file.assert_called_once_with("fixture.audio", duration_seconds=61.0)
 
@@ -1227,8 +1230,8 @@ class RecoveryRetentionTests(unittest.TestCase):
         ):
             overridden = build_runtime_config()
 
-        self.assertEqual(defaults.recovery_request_limit, 20)
-        self.assertEqual(defaults.failed_recovery_limit, 20)
+        self.assertEqual(defaults.recovery_request_limit, 0)
+        self.assertEqual(defaults.failed_recovery_limit, 0)
         self.assertEqual(overridden.recovery_request_limit, 3)
         self.assertEqual(overridden.failed_recovery_limit, 7)
 

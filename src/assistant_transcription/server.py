@@ -524,14 +524,15 @@ async def transcribe_raw(request: Request):
                 content={"error": "Empty request body.", "timings": timings},
             )
 
-        recovery_started = time.perf_counter()
-        write_recovery_copy(tmp_path)
-        timings["latest_recovery_copy_ms"] = round(
-            (time.perf_counter() - recovery_started) * 1000
-        )
+        config = app.state.runtime_config
+        if config.recovery_request_limit:
+            recovery_started = time.perf_counter()
+            write_recovery_copy(tmp_path)
+            timings["latest_recovery_copy_ms"] = round(
+                (time.perf_counter() - recovery_started) * 1000
+            )
 
         preprocessing_started = time.perf_counter()
-        config = app.state.runtime_config
         with ExitStack() as preprocessing_stack:
             preparation = prepare_audio_for_transcription(
                 tmp_path,
@@ -632,7 +633,7 @@ async def transcribe_raw(request: Request):
         )
         return response
     except Exception as exc:
-        if tmp_path is not None:
+        if tmp_path is not None and app.state.runtime_config.failed_recovery_limit:
             failed_recovery_started = time.perf_counter()
             preserve_failed_request(tmp_path, exc)
             timings["failed_recovery_copy_ms"] = round(
