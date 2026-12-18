@@ -64,6 +64,7 @@ from .postprocessing import (
     restore_technical_terms as restore_technical_terms,
 )
 from .preprocessing import prepare_audio_for_transcription
+from .terminal_title import set_terminal_title
 
 
 def pipewire_microphone_sources() -> tuple[str, ...] | None:
@@ -1037,6 +1038,7 @@ def main() -> int:
     runtime_config = build_runtime_config(parse_args())
     try:
         with reserve_service_endpoint(runtime_config.host, runtime_config.port) as server_socket:
+            set_terminal_title()
             report_microphone_startup_status()
             configure_app(runtime_config)
             server = uvicorn.Server(

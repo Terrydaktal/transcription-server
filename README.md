@@ -57,6 +57,7 @@ transcription-server/
 - **Diagnostic retention (`.transcription_recovery`):** Keeps the 20 most recent request recordings (`latest_request.wav` + 19 numbered history slots) and up to 20 timestamped failed request/error pairs. Configure with `--recovery-request-limit` (`WHISPER_RECOVERY_REQUEST_LIMIT`) and `--failed-recovery-limit` (`WHISPER_FAILED_RECOVERY_LIMIT`); `0` disables that category.
 - **Desktop queue wakeup & startup lock:** On startup, the server reserves a per-user, per-port lock before loading any model — launching a second instance on the same port exits with a warning without touching the running server or queued recordings (locks release automatically on exit or crash). Once bound, startup automatically wakes `~/Dev/dictation/whisper/queue-worker.sh` if completed desktop recordings are waiting.
 - **Logging:** Generic HTTP access logs are hidden by default (`--http-access-log` or `WHISPER_HTTP_ACCESS_LOG=true` enables them). Each result/failure timing block ends with a blank line and labels Whisper execution with `device=GPU`, `device=CPU`, `device=CPU(fallback)`, or `device=not-run`.
+- **Terminal title:** Interactive startup sets `transcription-server <directory>` using the full home-relative working path (including symlink paths). Xfce Terminal appends `- Terminal`; redirected logs contain no title escape sequence.
 
 ---
 
