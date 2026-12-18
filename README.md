@@ -15,6 +15,7 @@ transcription-server/
 ├── deploy-ai                            # Publish committed main revisions to the ai ROCm systemd service
 ├── transcription_consensus.py           # Symlink to src/assistant_transcription/consensus/merge.py for benchmarks
 ├── src/assistant_transcription/
+│   ├── voice_batch.py                   # VAD, packing and per-clip timestamp reconstruction
 │   ├── server.py                        # FastAPI /transcribe_raw, /transcribe_segments, /health & startup lock
 │   ├── priority_lock.py                 # 2-tier async priority GPU lock (live dictation > batch segments)
 │   ├── segments.py                      # Cross-backend timestamped segment transcription & Silero VAD fallback
