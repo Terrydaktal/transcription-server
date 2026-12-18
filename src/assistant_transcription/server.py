@@ -534,15 +534,17 @@ async def transcribe_raw(request: Request):
 
         preprocessing_started = time.perf_counter()
         with ExitStack() as preprocessing_stack:
+            whisper = isinstance(app.state.transcriber, FasterWhisperTranscriber)
             preparation = prepare_audio_for_transcription(
                 tmp_path,
+                whisper=whisper,
                 enabled=config.low_frequency_filter_enabled,
                 cutoff_hz=config.low_frequency_filter_cutoff_hz,
                 ratio_threshold=config.low_frequency_filter_ratio_threshold,
                 absolute_dbfs_threshold=config.low_frequency_filter_absolute_dbfs,
                 dc_offset_threshold=config.low_frequency_filter_dc_offset_threshold,
             )
-            if config.low_frequency_filter_enabled:
+            if whisper or config.low_frequency_filter_enabled:
                 preprocessing_result = await run_file_operation(
                     preprocessing_stack.enter_context, preparation
                 )
@@ -583,11 +585,13 @@ async def transcribe_raw(request: Request):
                 options = {}
                 if isinstance(transcriber, FasterWhisperTranscriber) and preprocessing_result.analysis:
                     options["duration_seconds"] = preprocessing_result.analysis.duration_seconds
+                samples = getattr(preprocessing_result, "samples", None)
                 original_text = await run_file_operation(
                     transcriber.transcribe_file,
-                    preprocessing_result.transcription_path,
+                    samples if samples is not None else preprocessing_result.transcription_path,
                     **options,
                 )
+                device = format_transcription_device(transcriber)
                 timings["server_transcribe_ms"] = round(
                     (time.perf_counter() - transcribe_started) * 1000
                 )
@@ -660,11 +664,8 @@ async def transcribe_raw(request: Request):
             (time.perf_counter() - cleanup_started) * 1000
         )
         timings["server_total_ms"] = round((time.perf_counter() - request_started) * 1000)
-        device = (
-            format_transcription_device(app.state.transcriber)
-            if inference_attempted
-            else "not-run"
-        )
+        if outcome != "success":
+            device = format_transcription_device(app.state.transcriber) if inference_attempted else "not-run"
         timing_fields = format_timing_fields(outcome, timings, device=device)
         separator = "" if defer_separator else "\n"
         if transcription_event is not None:

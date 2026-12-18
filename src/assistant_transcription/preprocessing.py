@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import itertools
 import math
 import subprocess
 import tempfile
+import wave
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -119,6 +122,10 @@ class AudioAnalysis:
 
 
 def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
+    return _analyze(_resampled_frames(audio_path))
+
+
+def _analyze(frames_in: Iterator[np.ndarray]) -> AudioAnalysis:
     frame_levels: list[float] = []
     frame_low_ratios: list[float] = []
     frame_low_dbfs: list[float] = []
@@ -127,7 +134,7 @@ def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
     peak = 0.0
     buffer = np.empty(0, dtype=np.float32)
 
-    for samples in _resampled_frames(audio_path):
+    for samples in frames_in:
         sample_count += len(samples)
         samples64 = samples.astype(np.float64, copy=False)
         sample_sum += float(np.sum(samples64))
@@ -149,7 +156,7 @@ def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
         buffer = buffer[len(windows) * HOP_SIZE :]
 
     if not frame_levels or sample_count == 0:
-        raise ValueError(f"Audio file contains no decodable samples: {audio_path}")
+        raise ValueError("Audio file contains no decodable analysis frames")
 
     levels = np.asarray(frame_levels)
     noise_floor_dbfs = float(np.percentile(levels, 10))
@@ -185,6 +192,68 @@ def analyze_audio(audio_path: str | Path) -> AudioAnalysis:
     )
 
 
+def _pcm_samples(source, max_samples):
+    """Fast path for complete 16 kHz mono, signed 16-bit PCM WAVs."""
+    try:
+        with wave.open(io.BytesIO(source) if isinstance(source, bytes) else str(source), "rb") as wav:
+            count = wav.getnframes()
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (
+                1, 2, ANALYSIS_SAMPLE_RATE, "NONE"
+            ) or not count:
+                return None
+            if max_samples is not None and count > max_samples:
+                raise ValueError("Audio exceeds the worker duration limit")
+            data = wav.readframes(count)
+            if len(data) != 2 * count:
+                return None
+            return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+    except (wave.Error, EOFError, RuntimeError):
+        return None
+
+
+def decode_whisper(source: str | Path | bytes, *, analyze=False, max_samples=None):
+    """Decode once. Keep the float analysis and Whisper's s16 rounding distinct."""
+    pcm = _pcm_samples(source, max_samples)
+    if pcm is not None:
+        block = HOP_SIZE * ANALYSIS_BATCH_FRAMES
+        frames = (pcm[i:i + block] for i in range(0, pcm.size, block))
+        return pcm, _analyze(frames) if analyze else None
+
+    import av
+
+    # Reuse the pinned faster-whisper decoder's frame handling. Its file
+    # wrapper forces a process-wide GC after every clip, even for PCM.
+    from faster_whisper.audio import _group_frames, _ignore_invalid_frames
+
+    raw = io.BytesIO()
+    stream = io.BytesIO(source) if isinstance(source, bytes) else str(source)
+    with av.open(stream, mode="r", metadata_errors="ignore") as container:
+        if not container.streams.audio:
+            raise ValueError("No audio stream")
+        frames = _ignore_invalid_frames(container.decode(audio=0))
+        mono = av.AudioResampler(format="s16", layout="mono", rate=ANALYSIS_SAMPLE_RATE)
+        floats = av.AudioResampler(format="flt", layout="mono", rate=ANALYSIS_SAMPLE_RATE) if analyze else None
+
+        def consume():
+            for frame in itertools.chain(_group_frames(frames, 500_000), [None]):
+                for output in mono.resample(frame):
+                    if max_samples is not None and raw.tell() // 2 + output.samples > max_samples:
+                        raise ValueError("Audio exceeds the worker duration limit")
+                    raw.write(output.to_ndarray())
+                if floats is not None:
+                    for output in floats.resample(frame):
+                        yield output.to_ndarray()[0]
+
+        if analyze:
+            analysis = _analyze(consume())
+        else:
+            for _ in consume():
+                pass
+            analysis = None
+    samples = np.frombuffer(raw.getbuffer(), dtype=np.int16).astype(np.float32) / 32768.0
+    return samples, analysis
+
+
 @dataclass
 class AudioPreprocessingResult:
     transcription_path: str
@@ -193,6 +262,7 @@ class AudioPreprocessingResult:
     filter_reason: str = "not-run"
     filtered_analysis: AudioAnalysis | None = None
     error: str | None = None
+    samples: np.ndarray | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -212,6 +282,7 @@ def prepare_audio_for_transcription(
     *,
     enabled: bool = True,
     analyze_when_disabled: bool = False,
+    whisper: bool = False,
     cutoff_hz: float = 80.0,
     ratio_threshold: float = 0.25,
     absolute_dbfs_threshold: float = -35.0,
@@ -222,12 +293,15 @@ def prepare_audio_for_transcription(
     temporary_path: Path | None = None
 
     try:
+        if whisper:
+            result.samples, result.analysis = decode_whisper(source_path, analyze=enabled or analyze_when_disabled)
+        elif enabled or analyze_when_disabled:
+            result.analysis = analyze_audio(source_path)
+
         if not enabled:
             result.filter_reason = "disabled"
-            if analyze_when_disabled:
-                result.analysis = analyze_audio(source_path)
         else:
-            result.analysis = analyze_audio(source_path)
+            assert result.analysis is not None
             should_filter, reason = result.analysis.should_filter(
                 ratio_threshold=ratio_threshold,
                 absolute_dbfs_threshold=absolute_dbfs_threshold,
@@ -252,12 +326,18 @@ def prepare_audio_for_transcription(
                     str(temporary_path),
                 ]
                 subprocess.run(command, check=True, capture_output=True, text=True)
-                result.filtered_analysis = analyze_audio(temporary_path)
+                if whisper:
+                    filtered_samples, result.filtered_analysis = decode_whisper(temporary_path, analyze=True)
+                else:
+                    result.filtered_analysis = analyze_audio(temporary_path)
+                assert result.filtered_analysis is not None
                 if result.filtered_analysis.peak_dbfs >= -0.1:
                     raise RuntimeError(
                         "high-pass output has insufficient peak headroom "
                         f"({result.filtered_analysis.peak_dbfs:.2f} dBFS)"
                     )
+                if whisper:
+                    result.samples = filtered_samples
                 result.transcription_path = str(temporary_path)
                 result.filter_applied = True
     except Exception as exc:  # noqa: BLE001 - preprocessing must fail open

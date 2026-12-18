@@ -1,6 +1,8 @@
 import gc
 from typing import Any
 
+import numpy as np
+
 from ..config import RuntimeConfig
 from ..log_output import service_log as print
 from ..preprocessing import ANALYSIS_SAMPLE_RATE, _resampled_frames
@@ -45,7 +47,7 @@ class FasterWhisperTranscriber:
         self._load_primary_model()
 
     def transcribe_file(
-        self, audio_path: str, *, duration_seconds: float | None = None
+        self, audio_path: str | np.ndarray, *, duration_seconds: float | None = None
     ) -> str:
         return self._run_transcription(
             audio_path, options=None, duration_seconds=duration_seconds
@@ -53,7 +55,7 @@ class FasterWhisperTranscriber:
 
     def transcribe_segments(
         self,
-        audio_path: str,
+        audio_path: str | np.ndarray,
         options: dict[str, Any] | None = None,
     ) -> SegmentTranscriptionResult:
         text = self._run_transcription(
@@ -69,7 +71,7 @@ class FasterWhisperTranscriber:
 
     def _run_transcription(
         self,
-        audio_path: str,
+        audio_path: str | np.ndarray,
         options: dict[str, Any] | None,
         *,
         duration_seconds: float | None = None,
@@ -83,6 +85,8 @@ class FasterWhisperTranscriber:
         self._active_options = opts
         try:
             primary_model = self._get_primary_model()
+            if isinstance(audio_path, np.ndarray) and duration_seconds is None:
+                duration_seconds = len(audio_path) / ANALYSIS_SAMPLE_RATE
             batched_override = opts.get("batched")
             batch_size = int(opts.get("batch_size") or self.config.long_audio_batch_size)
             if batched_override is not None:
@@ -281,7 +285,7 @@ class FasterWhisperTranscriber:
 
         return opts
 
-    def _transcribe_with_model(self, model, audio_path: str) -> str:
+    def _transcribe_with_model(self, model, audio_path: str | np.ndarray) -> str:
         opts = getattr(self, "_active_options", None) or {}
         segments, info = model.transcribe(
             audio_path, **self._transcription_options(opts, for_batched=False)
@@ -289,7 +293,7 @@ class FasterWhisperTranscriber:
         self._record_info(info)
         return self._consume_segments(segments)
 
-    def _transcribe_batched(self, primary_model, audio_path: str) -> str:
+    def _transcribe_batched(self, primary_model, audio_path: str | np.ndarray) -> str:
         if self._batched_pipeline is None:
             self._batched_pipeline = self._batched_pipeline_cls(primary_model)
         opts = getattr(self, "_active_options", None) or {}
