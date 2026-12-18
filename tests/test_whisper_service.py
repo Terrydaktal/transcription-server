@@ -1142,7 +1142,43 @@ class TranscriptionLogTests(unittest.IsolatedAsyncioTestCase):
             device="cuda", desktop=True,
             delivery_payload={"status": "complete", "details": details},
         )
-        self.assertTrue(output.endswith(f"Client: Paste shortcut sent (unconfirmed): {details}\n\n"))
+        self.assertTrue(output.endswith(
+            "Client: Paste shortcut sent (unconfirmed): total_ms=1106 client_paste_shortcut_sent_ms=120\n\n"
+        ))
+
+    async def test_clipboard_trace_metadata_is_not_in_normal_server_output(self):
+        stages = (
+            "total_ms=2174 (client_stop_to_upload_ms=260 + client_network_and_delivery_overhead_ms=6 "
+            "+ server_total_ms=1738 + "
+        )
+        details = (
+            stages + "client_paste_shortcut_sent_ms=116 + client_clipboard_restore_ms=54) "
+            "paste_target_class=xfce4-terminal paste_clipboard_backend=copyq paste_shortcut=ctrl_v "
+            "paste_id=39fcc4a0-ef1e-46e4-b8fd-5c68e3b09d0a clipboard_offer_tagged=1 "
+            "paste_shortcut_sent_epoch=1796650128.828137 clipboard_restore_begin_epoch=1796650128.859214 "
+            "clipboard_restore_finished_epoch=1796650128.881750"
+        )
+        for trigger in ("transfer-complete", "timeout", "disabled"):
+            with self.subTest(trigger=trigger):
+                _, output, _ = await self.render_request(
+                    device="cuda", desktop=True,
+                    delivery_payload={
+                        "status": "complete", "details": f"{details} clipboard_restore_trigger={trigger}",
+                    },
+                )
+                if trigger == "timeout":
+                    expected = (
+                        stages + "client_paste_shortcut_sent_ms=116 + client_clipboard_restore_ms=54) "
+                        "clipboard_restore_trigger=timeout"
+                    )
+                else:
+                    expected = (
+                        "total_ms=2174 client_stop_to_upload_ms=260 client_network_and_delivery_overhead_ms=6 "
+                        "server_total_ms=1738 client_paste_shortcut_sent_ms=116"
+                    )
+                self.assertTrue(output.endswith(
+                    f"Client: Paste shortcut sent (unconfirmed): {expected}\n\n"
+                ))
 
     async def test_desktop_empty_transcript_closes_without_delivery_report(self):
         for text in ("", " \t "):

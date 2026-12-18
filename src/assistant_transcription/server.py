@@ -910,6 +910,42 @@ async def transcribe_segments(request: Request):
             os.remove(tmp_path)
 
 
+_CLIPBOARD_DEBUG_FIELDS = frozenset({
+    "paste_target_class",
+    "paste_clipboard_backend",
+    "paste_shortcut",
+    "paste_id",
+    "clipboard_offer_tagged",
+    "clipboard_restore_trigger",
+    "paste_shortcut_sent_epoch",
+    "clipboard_restore_begin_epoch",
+    "clipboard_restore_finished_epoch",
+})
+
+
+def compact_clipboard_delivery(details: str) -> str:
+    fields = details.split()
+    timeout = "clipboard_restore_trigger=timeout" in fields
+    summary = " ".join(field for field in fields if field.split("=", 1)[0] not in _CLIPBOARD_DEBUG_FIELDS)
+    if timeout:
+        return f"{summary} clipboard_restore_trigger=timeout".strip()
+
+    summary, removed = re.subn(
+        r"(?:^| )(?:\+ )?client_clipboard_restore_ms=[0-9]+(?= |\)|$)",
+        "",
+        summary,
+    )
+    if removed:
+        # total_ms still includes restore, so don't present the visible stages as a sum.
+        summary = re.sub(
+            r"(\btotal_ms=-?[0-9]+) \(([^()]*)\)",
+            lambda match: f"{match[1]} {match[2].replace(' + ', ' ')}",
+            summary,
+            count=1,
+        )
+    return summary.strip()
+
+
 @app.post("/client-event", include_in_schema=False)
 @app.post("/desktop-delivery-report")
 async def desktop_delivery_report(request: Request):
@@ -926,6 +962,7 @@ async def desktop_delivery_report(request: Request):
     }.get(status, f"Delivery report received [{status}]")
     if status == "complete" and re.search(r"\b(?:client_paste_shortcut_sent_ms|paste_shortcut)=", details):
         label = "Paste shortcut sent (unconfirmed)"
+        details = compact_clipboard_delivery(details)
     separator = "\n" if status in {"complete", "refused", "failed"} else ""
     if details:
         print(f"{label}: {details}{separator}")
