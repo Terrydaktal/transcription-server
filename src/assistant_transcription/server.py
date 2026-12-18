@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import log_output
+from .batch_api import register_batch
 from .priority_lock import (
     PRIORITY_BATCH_SEGMENTS,
     PRIORITY_LIVE_DICTATION,
@@ -180,7 +181,7 @@ app.state.active_transcriptions = 0
 
 @app.middleware("http")
 async def track_transcriptions(request: Request, call_next):
-    if request.method != "POST" or request.url.path not in {"/transcribe_raw", "/transcribe_segments"}:
+    if request.method != "POST" or request.url.path not in {"/transcribe_raw", "/transcribe_segments", "/transcribe_batch"}:
         return await call_next(request)
     app.state.active_transcriptions += 1
     try:
@@ -725,9 +726,12 @@ async def health():
         "active_transcriptions": app.state.active_transcriptions,
         "gpu_busy": lock.locked,
         "gpu_waiters": lock.pending_count,
-        "endpoints": ["/health", "/transcribe_raw", "/transcribe_segments"],
+        "endpoints": ["/health", "/transcribe_raw", "/transcribe_segments", "/transcribe_batch"],
     }
 
+
+
+register_batch(app, ensure_transcriber_loaded, get_gpu_lock, PRIORITY_BATCH_SEGMENTS)
 
 
 segment_slots = asyncio.Semaphore(2)
